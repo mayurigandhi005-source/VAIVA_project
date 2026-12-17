@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form 
 from pydantic import BaseModel, EmailStr
 import mysql.connector
 
@@ -88,3 +88,45 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+#MODULE -2
+import os
+from pypdf import PdfReader
+
+# Create a folder to store uploaded PDFs
+os.makedirs("uploaded_resumes", exist_ok=True)
+
+@app.post("/upload-resume")
+async def upload_resume(student_id: int = Form(...), file: UploadFile = File(...)):
+    # 1. Save the PDF file locally
+    file_path = f"uploaded_resumes/{file.filename}"
+    with open(file_path, "wb") as f:
+        f.write(await file.read())
+
+    # 2. Extract text from the PDF
+    reader = PdfReader(file_path)
+    extracted_text = ""
+    for page in reader.pages:
+        extracted_text += page.extract_text() + "\n"
+
+    # 3. Save into your MySQL 'resumes' table
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    query = """
+    INSERT INTO resumes (student_id, file_name, file_path, ai_keypoints)
+    VALUES (%s, %s, %s, %s)
+    """
+    cursor.execute(query, (student_id, file.filename, file_path, extracted_text))
+    connection.commit()
+
+    resume_id = cursor.lastrowid
+    cursor.close()
+    connection.close()
+
+    return {
+        "message": "Resume uploaded and scanned successfully",
+        "resume_id": resume_id,
+        "file_name": file.filename,
+        "preview_text": extracted_text[:300]  
+    }
