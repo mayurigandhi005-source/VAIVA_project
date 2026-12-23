@@ -6,11 +6,10 @@ from pydantic import BaseModel, EmailStr
 import mysql.connector
 from pypdf import PdfReader
 from google import genai
+from dotenv import load_dotenv
 
-# 1. Start the FastAPI app
 app = FastAPI()
 
-# Allow HTML webpages to talk to this Python backend
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -18,14 +17,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 2. Connect to Google Gemini AI
-from dotenv import load_dotenv
 load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ai = genai.Client(api_key=GEMINI_API_KEY)
-MODEL = "gemini-2.5-flash"
+MODEL = "gemini-3.5-flash-lite"
 
-# 3. Connect to MySQL Database ('resume')
 def connect_db():
     return mysql.connector.connect(
         host="localhost",
@@ -34,7 +30,15 @@ def connect_db():
         database="resume"
     )
 
-# 4. Input shapes (What data the frontend sends us)
+def delete_old_data():
+    db = connect_db()
+    pen = db.cursor()
+    pen.execute("DELETE FROM interviews WHERE created_at < NOW() - INTERVAL 10 DAY")
+    pen.execute("DELETE FROM resumes WHERE uploaded_at < NOW() - INTERVAL 10 DAY")
+    db.commit()
+    pen.close()
+    db.close()
+
 class RegisterInput(BaseModel):
     full_name: str
     email: EmailStr
@@ -56,31 +60,37 @@ class AnswerInput(BaseModel):
     question_text: str
     student_answer: str
 
+# ==========================================
+# MODULE 1: SIGNUP & LOGIN (ONLY 2 ADMINS ALLOWED)
+# ==========================================
+ALLOWED_ADMINS = ["tanvi@gmail.com", "mayuri@gmail.com"]  # <-- Put your 2 exact emails here
 
-# MODULE 1: SIGNUP & LOGIN
 @app.post("/register")
 def register(data: RegisterInput):
+    # Block anyone else from registering as Admin
+    if data.role == "admin" and data.email.lower() not in ALLOWED_ADMINS:
+        raise HTTPException(
+            status_code=403,
+            detail="Only authorized project owners can register as Admin. Please select Student."
+        )
+
     db = connect_db()
     pen = db.cursor()
-
     sql = "INSERT INTO users (full_name, email, password, role) VALUES (%s, %s, %s, %s)"
     pen.execute(sql, (data.full_name, data.email, data.password, data.role))
     db.commit()
-
     pen.close()
     db.close()
     return {"message": "Registered successfully"}
 
-
 @app.post("/login")
 def login(data: LoginInput):
+    delete_old_data()
     db = connect_db()
     pen = db.cursor(dictionary=True)
-
     sql = "SELECT * FROM users WHERE email=%s AND password=%s"
     pen.execute(sql, (data.email, data.password))
     user = pen.fetchone()
-
     pen.close()
     db.close()
 
@@ -94,33 +104,53 @@ def login(data: LoginInput):
         "role": user["role"]
     }
 
-
-# MODULE 2: UPLOAD RESUME & EXTRACT KEY POINTS
+# ==========================================
+# MODULE 2: UPLOAD RESUME & FILL 5 PROFILE ROWS
+# ==========================================
 os.makedirs("uploaded_resumes", exist_ok=True)
 
 @app.post("/upload-resume")
 async def upload_resume(student_id: int = Form(...), file: UploadFile = File(...)):
-    # Step A: Save PDF into folder
     file_path = f"uploaded_resumes/{file.filename}"
     with open(file_path, "wb") as f:
         f.write(await file.read())
 
-    # Step B: Read text from PDF
     reader = PdfReader(file_path)
     pdf_text = ""
     for page in reader.pages:
         pdf_text += page.extract_text() + "\n"
 
-    # Step C: Ask Gemini AI to list key details from the resume
-    prompt = f"Summarize this resume into bullet points for Education, Skills, Projects, Certifications, and Experience:\n{pdf_text}"
-    ai_reply = ai.models.generate_content(model=MODEL, contents=prompt)
-    keypoints = ai_reply.text
+    prompt = f"""
+    Extract these 5 details from the resume text below. Keep each value concise (1 line, separated by ' · ').
+    If a section is missing in the resume, write 'Not mentioned'.
+    Resume text:
+    {pdf_text}
 
-    # Step D: Save into MySQL 'resumes' table
+    Reply ONLY in valid JSON with these exact keys:
+    {{
+        "education": "Education details here",
+        "skills": "Skills listed here",
+        "projects": "Projects listed here",
+        "certifications": "Certifications listed here",
+        "experience": "Experience or internships listed here"
+    }}
+    """
+    ai_reply = ai.models.generate_content(model=MODEL, contents=prompt)
+    clean_text = ai_reply.text.strip().replace("```json", "").replace("```", "").strip()
+    profile = json.loads(clean_text)
+
+    keypoints_text = (
+        f"Education: {profile['education']}\n"
+        f"Skills: {profile['skills']}\n"
+        f"Projects: {profile['projects']}\n"
+        f"Certifications: {profile['certifications']}\n"
+        f"Experience: {profile['experience']}"
+    )
+
     db = connect_db()
     pen = db.cursor()
     sql = "INSERT INTO resumes (student_id, file_name, file_path, ai_keypoints) VALUES (%s, %s, %s, %s)"
-    pen.execute(sql, (student_id, file.filename, file_path, keypoints))
+    pen.execute(sql, (student_id, file.filename, file_path, keypoints_text))
     db.commit()
 
     resume_id = pen.lastrowid
@@ -130,26 +160,25 @@ async def upload_resume(student_id: int = Form(...), file: UploadFile = File(...
     return {
         "message": "Resume scanned successfully",
         "resume_id": resume_id,
-        "ai_keypoints": keypoints
+        "profile": profile
     }
 
+# ==========================================
 # MODULE 3: START INTERVIEW (QUESTION 1 FROM RESUME)
+# ==========================================
 @app.post("/start-interview")
 def start_interview(data: StartInput):
     db = connect_db()
     pen = db.cursor(dictionary=True)
 
-    # Get the student's resume details
     pen.execute("SELECT ai_keypoints FROM resumes WHERE resume_id=%s", (data.resume_id,))
     resume = pen.fetchone()
 
-    # Create a new interview (10 questions, 15 minutes = 900 seconds)
     sql = "INSERT INTO interviews (student_id, resume_id, difficulty_level, max_questions, time_limit_seconds, status) VALUES (%s, %s, %s, 10, 900, 'in_progress')"
     pen.execute(sql, (data.student_id, data.resume_id, data.difficulty_level))
     db.commit()
     interview_id = pen.lastrowid
 
-    # Ask Gemini AI for Question 1 based on their resume
     prompt = f"""
     You are VIVA, a friendly interviewer. Difficulty: {data.difficulty_level}.
     Student Resume: {resume['ai_keypoints']}
@@ -167,13 +196,14 @@ def start_interview(data: StartInput):
         "question_text": ai_reply.text.strip()
     }
 
+# ==========================================
 # MODULE 3 & 4: CHECK ANSWER + NEXT RESUME QUESTION
+# ==========================================
 @app.post("/submit-answer")
 def submit_answer(data: AnswerInput):
     db = connect_db()
     pen = db.cursor(dictionary=True)
 
-    # 1. Get resume details and difficulty
     pen.execute("""
         SELECT r.ai_keypoints, i.difficulty_level 
         FROM interviews i JOIN resumes r ON i.resume_id = r.resume_id 
@@ -181,11 +211,9 @@ def submit_answer(data: AnswerInput):
     """, (data.interview_id,))
     info = pen.fetchone()
 
-    # 2. Get old questions so AI does not repeat them
     pen.execute("SELECT question_text FROM interview_qa WHERE interview_id=%s", (data.interview_id,))
     old_questions = [row["question_text"] for row in pen.fetchall()]
 
-    # 3. Ask Gemini to grade the answer & make the next resume-based question
     prompt = f"""
     Student Resume: {info['ai_keypoints']}
     Difficulty: {info['difficulty_level']}
@@ -204,12 +232,10 @@ def submit_answer(data: AnswerInput):
     clean_text = ai_reply.text.strip().replace("```json", "").replace("```", "")
     result = json.loads(clean_text)
 
-    # 4. Save this question, answer, and score in MySQL
     sql = "INSERT INTO interview_qa (interview_id, question_number, question_text, student_answer, question_score, ai_note) VALUES (%s, %s, %s, %s, %s, %s)"
     pen.execute(sql, (data.interview_id, data.question_number, data.question_text, data.student_answer, result["score"], result["note"]))
     db.commit()
 
-    # 5. Check if all 10 questions are over
     if data.question_number >= 10:
         pen.execute("UPDATE interviews SET status='completed' WHERE interview_id=%s", (data.interview_id,))
         db.commit()
@@ -226,22 +252,19 @@ def submit_answer(data: AnswerInput):
         "next_question_text": result["next_question"]
     }
 
-
 # ==========================================
-# MODULE 5: FINAL DASHBOARD & REPORT
+# MODULE 5: FINAL DASHBOARD & REPORT (WITH REAL DATES)
 # ==========================================
 @app.get("/dashboard/{interview_id}")
 def get_dashboard(interview_id: int):
     db = connect_db()
     pen = db.cursor(dictionary=True)
 
-    # Get all 10 answers & scores
     pen.execute("SELECT * FROM interview_qa WHERE interview_id=%s ORDER BY question_number", (interview_id,))
     qa_list = pen.fetchall()
 
     total_score = sum(row["question_score"] for row in qa_list)
 
-    # Ask Gemini to split the total score into the 6 evaluation parameters
     prompt = f"""
     Answers & Scores: {qa_list}
     Total Score: {total_score} out of 100.
@@ -262,7 +285,7 @@ def get_dashboard(interview_id: int):
     clean_text = ai_reply.text.strip().replace("```json", "").replace("```", "")
     report = json.loads(clean_text)
 
-    # Save final report in MySQL
+    pen.execute("DELETE FROM interview_reports WHERE interview_id=%s", (interview_id,))
     sql = """
     INSERT INTO interview_reports 
     (interview_id, overall_score, correctness_score, technical_score, communication_score, grammar_score, clarity_score, response_time_score, ai_feedback, improvement_area)
@@ -277,29 +300,40 @@ def get_dashboard(interview_id: int):
     ))
     db.commit()
 
+    pen.execute("SELECT student_id FROM interviews WHERE interview_id=%s", (interview_id,))
+    student_row = pen.fetchone()
+
+    pen.execute("""
+        SELECT i.interview_id, i.difficulty_level, r.overall_score, DATE_FORMAT(i.created_at, '%d %b') AS held_date
+        FROM interview_reports r
+        JOIN interviews i ON r.interview_id = i.interview_id
+        WHERE i.student_id = %s
+        ORDER BY i.interview_id ASC
+    """, (student_row["student_id"],))
+    history_list = pen.fetchall()
+
     pen.close()
     db.close()
 
     return {
         "overall_score": total_score,
         "rubric_breakdown": report,
-        "question_wise_marks": qa_list
+        "question_wise_marks": qa_list,
+        "history": history_list
     }
 
-
-
+# ==========================================
 # ADMIN: VIEW ALL USERS & SCORES
-
+# ==========================================
 @app.get("/admin/overview")
 def admin_overview():
+    delete_old_data()
     db = connect_db()
     pen = db.cursor(dictionary=True)
 
-    # 1. Fetch all registered students and admins
     pen.execute("SELECT user_id, full_name, email, role FROM users")
     users = pen.fetchall()
 
-    # 2. Fetch all completed interview scores
     pen.execute("""
         SELECT u.full_name, i.difficulty_level, r.overall_score, r.improvement_area
         FROM interview_reports r
